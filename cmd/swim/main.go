@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"net"
@@ -61,20 +62,40 @@ func main() {
 
 	defer conn.Close()
 
+	var pendingSeq uint64
+	waiting := false
+	var expectedAddr net.Addr
+
 	if *peer != "" {
 		addr, err := net.ResolveUDPAddr("udp4", *peer)
 
 		if err != nil {
-			fmt.Printf("Error in converting to udpaddr: %v", err)
+			fmt.Printf("error in resolving peer address: %v", err)
 			return
 		}
 
-		_, err = conn.WriteTo([]byte("hello"), addr)
+		msg := swim.Message{
+			Type: "ping",
+			From: *id,
+			Seq:  1,
+		}
+
+		jsonData, err := json.Marshal(msg)
+		if err != nil {
+			fmt.Printf("error in marshalling message: %v", err)
+			return
+		}
+
+		_, err = conn.WriteTo(jsonData, addr)
 
 		if err != nil {
 			fmt.Printf("error in sending message: %v", err)
 			return
 		}
+
+		pendingSeq = msg.Seq
+		expectedAddr = addr
+		waiting = true
 
 	}
 
@@ -88,11 +109,31 @@ func main() {
 			return
 		}
 
+		var msg swim.Message
+		err = json.Unmarshal(buffer[:n], &msg)
+		if err != nil {
+			fmt.Printf("error in unmarshalling message %v", err)
+			continue
+		}
+
 		fmt.Printf("recieved %d bytes from %s\n", n, sender)
 		fmt.Printf("%s\n", string(buffer[:n]))
 
-		if string(buffer[:n]) == "hello" {
-			_, err = conn.WriteTo([]byte("ack"), sender)
+		if msg.Type == "ping" {
+
+			ack := swim.Message{
+				Type: "ack",
+				From: *id,
+				Seq:  msg.Seq,
+			}
+
+			jsondata, err := json.Marshal(ack)
+			if err != nil {
+				fmt.Printf("error in marshalling ack: %v", err)
+				continue
+			}
+
+			_, err = conn.WriteTo(jsondata, sender)
 
 			if err != nil {
 				fmt.Printf("error in sending message: %v", err)
@@ -100,5 +141,26 @@ func main() {
 			}
 		}
 
+		if msg.Type == "ack" {
+
+			if waiting == false {
+				continue
+			}
+
+			if msg.Seq != pendingSeq {
+				continue
+			}
+
+			if msg.From != *peerId {
+				continue
+			}
+
+			if sender.String() != expectedAddr.String() {
+				continue
+			}
+
+			fmt.Printf("probe succeeded\n")
+			waiting = false
+		}
 	}
 }
