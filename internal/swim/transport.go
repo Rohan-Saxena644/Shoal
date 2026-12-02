@@ -4,6 +4,11 @@ import (
 	"net"
 )
 
+type ReceivedMessage struct {
+	Message Message
+	Sender  net.Addr
+}
+
 func Listen(addr string) (net.PacketConn, error) {
 	result, err := net.ListenPacket("udp4", addr)
 	if err != nil {

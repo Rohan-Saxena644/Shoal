@@ -2,14 +2,19 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
+	"os"
 	"swim/internal/swim"
+	"time"
 )
 
 func main() {
 	node := swim.Node{}
+
+	c := make(chan swim.ReceivedMessage)
 
 	id := flag.String("id", "node-a", "Unique ID for this node")
 	addr := flag.String("addr", "127.0.0.1:9001", "UDP address for this node")
@@ -97,6 +102,11 @@ func main() {
 		expectedAddr = addr
 		waiting = true
 
+		err = conn.SetReadDeadline(time.Now().Add(time.Second))
+		if err != nil {
+			fmt.Printf("error in setting read deadline: %v", err)
+			return
+		}
 	}
 
 	buffer := make([]byte, 1024)
@@ -104,6 +114,18 @@ func main() {
 	for {
 
 		n, sender, err := conn.ReadFrom(buffer)
+
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			fmt.Printf("read deadline exceeded %v\n", pendingSeq)
+			waiting = false
+			err = conn.SetReadDeadline(time.Time{})
+			if err != nil {
+				fmt.Printf("error in setting read deadline: %v", err)
+				return
+			}
+			continue
+		}
+
 		if err != nil {
 			fmt.Printf("error: %v", err)
 			return
@@ -161,6 +183,11 @@ func main() {
 
 			fmt.Printf("probe succeeded\n")
 			waiting = false
+			err = conn.SetReadDeadline(time.Time{})
+			if err != nil {
+				fmt.Printf("error in setting read deadline: %v", err)
+				return
+			}
 		}
 	}
 }
