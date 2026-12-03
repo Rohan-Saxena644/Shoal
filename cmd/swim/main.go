@@ -2,11 +2,11 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
+
 	"flag"
 	"fmt"
 	"net"
-	"os"
+
 	"swim/internal/swim"
 	"time"
 )
@@ -72,6 +72,10 @@ func main() {
 	waiting := false
 	var expectedAddr net.Addr
 
+	var probeTimer *time.Timer
+	var timeoutC <-chan time.Time
+	var tickC <-chan time.Time
+
 	if *peer != "" {
 		addr, err := net.ResolveUDPAddr("udp4", *peer)
 
@@ -80,29 +84,11 @@ func main() {
 			return
 		}
 
-		msg := swim.Message{
-			Type: "ping",
-			From: *id,
-			Seq:  1,
-		}
-
-		jsonData, err := json.Marshal(msg)
-		if err != nil {
-			fmt.Printf("error in marshalling message: %v", err)
-			return
-		}
-
-		_, err = conn.WriteTo(jsonData, addr)
-
-		if err != nil {
-			fmt.Printf("error in sending message: %v", err)
-			return
-		}
-
-		pendingSeq = msg.Seq
 		expectedAddr = addr
-		waiting = true
 
+		ticker := time.NewTicker(time.Second * 2)
+		tickC = ticker.C
+		defer ticker.Stop()
 	}
 
 	go func() {
@@ -112,19 +98,8 @@ func main() {
 
 			n, sender, err := conn.ReadFrom(buffer)
 
-			if errors.Is(err, os.ErrDeadlineExceeded) {
-				fmt.Printf("read deadline exceeded %v\n", pendingSeq)
-				waiting = false
-				err = conn.SetReadDeadline(time.Time{})
-				if err != nil {
-					errorch <- fmt.Errorf("error in setting read deadline: %v", err)
-					return
-				}
-				continue
-			}
-
 			if err != nil {
-				errorch <- fmt.Errorf("error in setting read deadline: %v", err)
+				errorch <- fmt.Errorf("error in reading packet: %v", err)
 				return
 			}
 
@@ -135,15 +110,18 @@ func main() {
 				continue
 			}
 
-			// fmt.Printf("recieved %d bytes from %s\n", n, sender)
-			// fmt.Printf("%s\n", string(buffer[:n]))
-
 			message <- swim.ReceivedMessage{
 				Message: msg,
 				Sender:  sender,
 			}
 		}
 
+	}()
+
+	defer func() {
+		if probeTimer != nil {
+			probeTimer.Stop()
+		}
 	}()
 
 	for {
@@ -193,10 +171,48 @@ func main() {
 					continue
 				}
 
-				fmt.Printf("probe succeeded\n")
+				fmt.Printf("probe succeeded\n with seq: %v\n", msg.Seq)
 				waiting = false
+				probeTimer.Stop()
+				timeoutC = nil
 
 			}
+
+		case <-tickC:
+
+			if waiting == true {
+				continue
+			}
+
+			pendingSeq++
+
+			msg := swim.Message{
+				Type: "ping",
+				From: *id,
+				Seq:  pendingSeq,
+			}
+
+			jsonData, err := json.Marshal(msg)
+			if err != nil {
+				fmt.Printf("error in marshalling message: %v", err)
+				return
+			}
+
+			_, err = conn.WriteTo(jsonData, expectedAddr)
+
+			if err != nil {
+				fmt.Printf("error in sending message: %v", err)
+				return
+			}
+
+			waiting = true
+			probeTimer = time.NewTimer(time.Second)
+			timeoutC = probeTimer.C
+
+		case <-timeoutC:
+			fmt.Printf("This sequence number timed out: %d\n", pendingSeq)
+			waiting = false
+			timeoutC = nil
 
 		case err := <-errorch:
 			fmt.Printf("error is %v", err)
@@ -204,4 +220,5 @@ func main() {
 		}
 
 	}
+
 }
