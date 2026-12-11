@@ -1,9 +1,11 @@
 # Node executable
 
-Create main.go here when you are ready to wire up one node.
+Run from the repository root with `go run ./cmd/swim`.
 
-This directory will handle startup configuration, starting the node, and shutdown.
-Keep protocol behavior in internal/swim so tests can exercise it without launching
-an executable. Once implemented, run the command with `go run ./cmd/swim`.
+`main.go` configures a local node, opens its UDP socket, starts one receiver
+goroutine, and runs the protocol from the main event loop. `config.go` parses
+static peer lists. See the root README for three-node commands and failure demos.
 
-There is deliberately no executable implementation yet.
+The protocol lives in `internal/swim/protocol.go`, where tests can deliver messages
+and advance time without sockets. Main owns protocol state; the receiver only
+decodes messages and forwards them through a channel.

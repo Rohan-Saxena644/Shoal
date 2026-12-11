@@ -1,224 +1,162 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
-
 	"flag"
 	"fmt"
 	"net"
-
+	"os"
+	"os/signal"
+	"strings"
 	"swim/internal/swim"
+	"syscall"
 	"time"
 )
 
 func main() {
-	node := swim.Node{}
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
 
+func run() error {
 	id := flag.String("id", "node-a", "Unique ID for this node")
 	addr := flag.String("addr", "127.0.0.1:9001", "UDP address for this node")
-	peer := flag.String("peer", "", "destination udp address")
-	peerId := flag.String("peer-id", "", "ID of the peer node")
+	peers := flag.String("peers", "", "Known peers: node-b=127.0.0.1:9002,node-c=127.0.0.1:9003")
+	peer := flag.String("peer", "", "Single peer address (legacy flag)")
+	peerID := flag.String("peer-id", "", "Single peer ID (legacy flag)")
+	config := swim.DefaultConfig()
+	flag.DurationVar(&config.ProbeInterval, "probe-interval", config.ProbeInterval, "Time between probes")
+	flag.DurationVar(&config.DirectTimeout, "probe-timeout", config.DirectTimeout, "Direct acknowledgement timeout")
+	flag.DurationVar(&config.IndirectTimeout, "indirect-timeout", config.IndirectTimeout, "Indirect acknowledgement timeout")
+	flag.DurationVar(&config.SuspectTimeout, "suspect-timeout", config.SuspectTimeout, "Time a suspicion lasts before dead")
+	flag.IntVar(&config.Helpers, "helpers", config.Helpers, "Maximum indirect probe helpers")
+	dropPingFrom := flag.String("drop-ping-from", "", "Demo: ignore incoming pings from these comma-separated node IDs")
 	flag.Parse()
 
-	if *peerId == "" && *peer != "" {
-		fmt.Printf("only peer address supplied")
-		return
+	if strings.TrimSpace(*id) == "" {
+		return fmt.Errorf("local node ID must not be empty")
 	}
-
-	if *peerId != "" && *peer == "" {
-		fmt.Printf("peer id but peer address not there")
-		return
+	if (*peer == "") != (*peerID == "") {
+		return fmt.Errorf("supply both -peer and -peer-id")
 	}
-
-	if *peerId == *id {
-		fmt.Printf("local id is equal to peer id supplied")
-		return
+	if *peers != "" && *peer != "" {
+		return fmt.Errorf("use either -peers or the single-peer flags")
 	}
-
-	if *addr == "" {
-		fmt.Printf("address not supplied")
-		return
-	}
-
-	member := swim.Member{
-		ID:     *id,
-		Addr:   *addr,
-		Status: "alive",
-	}
-
-	node.Members = make(map[string]swim.Member)
-	node.Info = member
-	node.Members[member.ID] = member
-	if *peerId != "" && *peerId != *id {
-		node.Members[*peerId] = swim.Member{
-			ID:     *peerId,
-			Addr:   *peer,
-			Status: "alive",
-		}
-	}
-
-	conn, err := swim.Listen(node.Info.Addr)
-	if err != nil {
-		fmt.Printf("connection was not established: %v", err)
-		return
-	}
-
-	defer conn.Close()
-
-	message := make(chan swim.ReceivedMessage)
-	errorch := make(chan error, 1)
-
-	var pendingSeq uint64
-	waiting := false
-	var expectedAddr net.Addr
-
-	var probeTimer *time.Timer
-	var timeoutC <-chan time.Time
-	var tickC <-chan time.Time
-
+	input := *peers
 	if *peer != "" {
-		addr, err := net.ResolveUDPAddr("udp4", *peer)
+		input = *peerID + "=" + *peer
+	}
+	members, err := parsePeers(input, *id)
+	if err != nil {
+		return err
+	}
+	localAddr, err := resolveAddress(*addr)
+	if err != nil {
+		return err
+	}
+	for _, member := range members {
+		if member.Addr == localAddr {
+			return fmt.Errorf("peer %s uses the local address", member.ID)
+		}
+	}
+	self := swim.Member{ID: *id, Addr: localAddr, Status: swim.Alive}
+	members[self.ID] = self
+	node := swim.Node{Info: self, Members: members}
 
+	conn, err := swim.Listen(localAddr)
+	if err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
+	defer conn.Close()
+	logf := func(format string, args ...any) {
+		fmt.Printf("[%s] %s\n", *id, fmt.Sprintf(format, args...))
+	}
+	send := func(msg swim.Message, destination net.Addr) error {
+		data, err := json.Marshal(msg)
 		if err != nil {
-			fmt.Printf("error in resolving peer address: %v", err)
-			return
+			return err
 		}
-
-		expectedAddr = addr
-
-		ticker := time.NewTicker(time.Second * 2)
-		tickC = ticker.C
-		defer ticker.Stop()
+		_, err = conn.WriteTo(data, destination)
+		return err
+	}
+	protocol, err := swim.NewProtocol(&node, config, send, logf)
+	if err != nil {
+		return err
+	}
+	ignoredPings := make(map[string]bool)
+	for _, name := range strings.Split(*dropPingFrom, ",") {
+		name = strings.TrimSpace(name)
+		if name != "" {
+			ignoredPings[name] = true
+		}
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	messages := make(chan swim.ReceivedMessage, 64)
+	errors := make(chan error, 1)
+	done := make(chan struct{})
 	go func() {
-		buffer := make([]byte, 1024)
-
-		for {
-
-			n, sender, err := conn.ReadFrom(buffer)
-
-			if err != nil {
-				errorch <- fmt.Errorf("error in reading packet: %v", err)
-				return
-			}
-
-			var msg swim.Message
-			err = json.Unmarshal(buffer[:n], &msg)
-			if err != nil {
-				fmt.Printf("error in unmarshalling message %v", err)
-				continue
-			}
-
-			message <- swim.ReceivedMessage{
-				Message: msg,
-				Sender:  sender,
-			}
-		}
-
+		defer close(done)
+		receive(ctx, conn, messages, errors, logf)
 	}()
-
 	defer func() {
-		if probeTimer != nil {
-			probeTimer.Stop()
-		}
+		stop()
+		conn.Close() // Unblock ReadFrom before waiting for the receiver.
+		<-done
 	}()
 
+	// Main owns protocol state. Packet handling also checks absolute deadlines,
+	// so a delayed clock event cannot turn a late acknowledgement into success.
+	clock := time.NewTicker(25 * time.Millisecond)
+	defer clock.Stop()
+	protocol.Tick(time.Now())
+	logf("listening on %s, known peers=%d", localAddr, len(members)-1)
 	for {
-
 		select {
-		case m := <-message:
-			msg := m.Message
-			sender := m.Sender
-
-			if msg.Type == "ping" {
-
-				ack := swim.Message{
-					Type: "ack",
-					From: *id,
-					Seq:  msg.Seq,
-				}
-
-				jsondata, err := json.Marshal(ack)
-				if err != nil {
-					fmt.Printf("error in marshalling ack: %v", err)
-					continue
-				}
-
-				_, err = conn.WriteTo(jsondata, sender)
-
-				if err != nil {
-					fmt.Printf("error in sending message: %v", err)
-					return
-				}
-			}
-
-			if msg.Type == "ack" {
-
-				if waiting == false {
-					continue
-				}
-
-				if msg.Seq != pendingSeq {
-					continue
-				}
-
-				if msg.From != *peerId {
-					continue
-				}
-
-				if sender.String() != expectedAddr.String() {
-					continue
-				}
-
-				fmt.Printf("probe succeeded\n with seq: %v\n", msg.Seq)
-				waiting = false
-				probeTimer.Stop()
-				timeoutC = nil
-
-			}
-
-		case <-tickC:
-
-			if waiting == true {
+		case incoming := <-messages:
+			if incoming.Message.Type == "ping" && ignoredPings[incoming.Message.From] {
+				logf("demo: dropped ping from %s", incoming.Message.From)
 				continue
 			}
-
-			pendingSeq++
-
-			msg := swim.Message{
-				Type: "ping",
-				From: *id,
-				Seq:  pendingSeq,
+			protocol.Handle(incoming, time.Now())
+		case <-clock.C:
+			protocol.Tick(time.Now())
+		case err := <-errors:
+			if ctx.Err() != nil {
+				return nil
 			}
+			return err
+		case <-ctx.Done():
+			logf("stopping")
+			return nil
+		}
+	}
+}
 
-			jsonData, err := json.Marshal(msg)
-			if err != nil {
-				fmt.Printf("error in marshalling message: %v", err)
-				return
+func receive(ctx context.Context, conn net.PacketConn, messages chan<- swim.ReceivedMessage, errors chan<- error, logf func(string, ...any)) {
+	buffer := make([]byte, 65535)
+	for {
+		n, sender, err := conn.ReadFrom(buffer)
+		if err != nil {
+			select {
+			case errors <- fmt.Errorf("read packet: %w", err):
+			case <-ctx.Done():
 			}
-
-			_, err = conn.WriteTo(jsonData, expectedAddr)
-
-			if err != nil {
-				fmt.Printf("error in sending message: %v", err)
-				return
-			}
-
-			waiting = true
-			probeTimer = time.NewTimer(time.Second)
-			timeoutC = probeTimer.C
-
-		case <-timeoutC:
-			fmt.Printf("This sequence number timed out: %d\n", pendingSeq)
-			waiting = false
-			timeoutC = nil
-
-		case err := <-errorch:
-			fmt.Printf("error is %v", err)
 			return
 		}
-
+		var msg swim.Message
+		if err := json.Unmarshal(buffer[:n], &msg); err != nil {
+			logf("ignored malformed packet from %s: %v", sender, err)
+			continue
+		}
+		select {
+		case messages <- swim.ReceivedMessage{Message: msg, Sender: sender}:
+		case <-ctx.Done():
+			return
+		}
 	}
-
 }

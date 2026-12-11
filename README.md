@@ -1,63 +1,117 @@
 # SWIM learning project
 
-A Go project for learning SWIM membership, gossip dissemination, and a
-consistent-hash ring. The learner writes the implementation.
+Go implementation of a membership failure detector, being built toward SWIM
+with gossip and a consistent-hash ring. Milestones 1–3 are implemented: UDP,
+periodic direct probes, indirect probes, and local alive/suspect/dead transitions.
+Gossip, incarnation numbers, joining/rejoining, and the hash ring are still pending.
 
-## Initial layout
+## Run three nodes
 
-- `go.mod`: module identity and Go version. The local module name is `swim`;
-  change it to your repository path if you later publish the module.
-- `cmd/swim/`: the eventual executable's startup and shutdown wiring.
-- `internal/swim/node.go`: the local node's state and lifecycle.
-- `internal/swim/member.go`: information this node holds about cluster members.
-- `internal/swim/transport.go`: UDP communication and message boundaries.
+Use three terminals from the repository root. Each node needs the same static
+list of other members. Unknown sender IDs/addresses are ignored. A configured
+peer starts as alive; configuration alone is not evidence of reachability.
 
-The three Go files currently contain only package declarations and prompts.
-They belong to one package: file boundaries organize related ideas without
-forcing interfaces or dependencies before the design is understood.
-`internal` keeps these packages private to this module's directory tree.
+Terminal A:
 
-Put tests next to the code they exercise, using `_test.go` filenames. Add
-`internal/ring` at milestone 5. Decide where terminal rendering and simulation
-belong once their requirements become concrete.
+```bash
+go run -race ./cmd/swim -id node-a -addr 127.0.0.1:9001 -peers 'node-b=127.0.0.1:9002,node-c=127.0.0.1:9003'
+```
 
-## Milestones
+Terminal B:
 
-1. Node state, UDP transport, membership list.
-2. Ping/ack loop and timeouts.
-3. Indirect probes and suspect/dead transitions.
-4. Piggybacked updates and incarnation numbers.
-5. Consistent hashing with virtual nodes and membership events.
-6. Fault injection and failure scenarios.
-7. Benchmarks, pprof, optimization, and write-up.
+```bash
+go run -race ./cmd/swim -id node-b -addr 127.0.0.1:9002 -peers 'node-a=127.0.0.1:9001,node-c=127.0.0.1:9003'
+```
 
-## Milestone 1 design prompts
+Terminal C:
 
-Before implementing, describe:
+```bash
+go run -race ./cmd/swim -id node-c -addr 127.0.0.1:9003 -peers 'node-a=127.0.0.1:9001,node-b=127.0.0.1:9002'
+```
 
-- What identifies a member, and how does that relate to its UDP address?
-- How does a node learn its initial peers?
-- Who owns the membership list, and who may read or change it?
-- How will a running node stop and release its socket?
-- Will your first experiment run several nodes in one process or separate processes?
+Start all three promptly (within the suspicion window), or use
+`-suspect-timeout 30s` on all three while arranging terminals. Ctrl+C shuts down
+and waits for the receiver to exit. Ctrl+Z suspends a process and keeps its port
+occupied. The legacy `-peer` and `-peer-id` pair still works for two nodes; configure
+both directions. Do not combine it with `-peers`.
 
-Start with the local node and membership data. Then open and close a UDP socket,
-then exchange one message between two local nodes. Add concurrency as needed.
+## Demonstrate an indirect probe
 
-## Small milestone 1 checks to write as behavior appears
+Start a fresh cluster with `-drop-ping-from node-a` added to B's command. This
+ignores only direct ping messages arriving at B from A. C can still ping B.
+Eventually A selects B as its random target and logs these steps:
 
-- Adding the same member twice follows your chosen duplicate policy.
-- Two nodes can bind distinct loopback UDP ports and exchange one message.
-  Let the OS allocate ports in tests to avoid collisions.
-- Malformed input produces a controlled result without crashing the receiver.
-- Closing a node unblocks a waiting receiver and releases its resources.
+1. Send a direct ping to B.
+2. After its direct deadline, select C as a helper and send a `ping-req`.
+3. C sends its own ping to B; B replies to C.
+4. C sends an `indirect-ack` to A, carrying A's original sequence and target.
+5. A logs `probe succeeded ... via=indirect`, keeping B alive.
 
-Use bounded waits in network tests so a missing message cannot hang the suite.
+The helper assigns its own local sequence to the forwarded ping. Its relay map
+remembers which original request that sequence belongs to, even while the helper
+has a separate probe of its own outstanding.
 
-## Development commands
+## Demonstrate a crash
 
-- `go fmt ./...`: format Go sources.
-- `go test ./...`: run tests once you write them.
-- `go test -race ./...`: check exercised concurrent paths once concurrency exists.
+Once the cluster is healthy, stop B with Ctrl+C. A and C eventually select B,
+fail the direct and indirect checks, and log `alive -> suspect`, then
+`suspect -> dead`. The timing includes random target selection.
 
-The initial scaffold has no tests, protocol behavior, or runnable command.
+Repeated failed probes do not restart the suspicion deadline. A successful fresh
+probe can clear a local suspicion before that deadline. This is a milestone 3
+local recovery policy: gossip and incarnation-based suspicion refutation come in
+milestone 4. Dead members are retained in the map but excluded from probe target
+selection, and are not automatically resurrected by a late acknowledgement or
+process restart. Restart the cluster for another fresh demo.
+
+Useful flags (defaults):
+
+- `-probe-interval 2s`: schedule one probe at a time, choosing a random non-dead peer.
+- `-probe-timeout 1s`: direct probe deadline.
+- `-indirect-timeout 1s`: additional wait for a helper response.
+- `-suspect-timeout 5s`: suspicion duration after the failed probe.
+- `-helpers 3`: maximum random alive helpers; excludes self and target.
+- `-drop-ping-from node-a`: optional demonstration of a failed direct path.
+
+## Code map
+
+- `cmd/swim/main.go`: flags, UDP JSON encoding, receiver goroutine, main event loop,
+  and signal-driven shutdown. Main is the only owner of protocol state.
+- `cmd/swim/config.go`: parse and validate multiple peer IDs and UDP addresses.
+- `internal/swim/node.go`, `member.go`: local node and its membership view.
+- `internal/swim/message.go`: wire messages; `Target` identifies an indirect target.
+- `internal/swim/transport.go`: open UDP sockets and carry decoded packets.
+- `internal/swim/protocol.go`: probe/relay bookkeeping and membership transitions.
+- `internal/swim/protocol_test.go`: deterministic packet delivery and virtual time.
+
+`Protocol.Tick(now)` advances deadlines and schedules probes. The executable
+calls it on a 25 ms clock. `Protocol.Handle(packet, now)` also expires overdue
+state before processing a packet, so the order in which ready timer and packet
+channels are selected cannot accept an acknowledgement after its final deadline.
+The clock is a simple implementation choice, not a performance optimization.
+
+## Checks
+
+```bash
+go test -race ./...
+go vet ./...
+```
+
+Tests cover direct and indirect success, wrong/stale acknowledgement rejection,
+source checks, independent helper/local probes, duplicate relay requests, helper
+expiry, suspicion recovery and expiry, non-extension of suspicion, a delayed event
+loop, peer parsing, receiver shutdown, and ten simulated nodes detecting a crashed
+member without declaring healthy peers dead. Protocol tests use virtual time and
+no operating-system sockets or sleeps. Receiver tests use an in-memory packet
+connection. They supplement the separate-process UDP demo above.
+
+## Remaining milestones
+
+4. Piggybacked gossip, incarnation numbers, and membership convergence.
+5. Consistent hashing with virtual nodes and measured key movement.
+6. Broader fault injection, partitions, recovery, and automated integration tests.
+7. Benchmarks, pprof, optimization, terminal view, and write-up.
+
+First performance questions to investigate later: allocations in JSON encoding,
+rebuilding/shuffling peer lists, and the cost of scanning deadlines on each tick.
+Measure before optimizing these paths.

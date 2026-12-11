@@ -1,0 +1,246 @@
+package swim
+
+import (
+	"fmt"
+	"math/rand"
+	"net"
+	"sort"
+	"time"
+)
+
+type Config struct {
+	ProbeInterval   time.Duration
+	DirectTimeout   time.Duration
+	IndirectTimeout time.Duration
+	SuspectTimeout  time.Duration
+	Helpers         int
+}
+
+func DefaultConfig() Config {
+	return Config{
+		ProbeInterval:   2 * time.Second,
+		DirectTimeout:   time.Second,
+		IndirectTimeout: time.Second,
+		SuspectTimeout:  5 * time.Second,
+		Helpers:         3,
+	}
+}
+
+type pendingProbe struct {
+	seq      uint64
+	target   string
+	deadline time.Time
+	indirect bool
+	helpers  map[string]bool
+}
+
+type relayProbe struct {
+	requester  string
+	requestSeq uint64
+	target     string
+	deadline   time.Time
+}
+
+// Protocol is owned by the main event loop. Its methods must not run concurrently.
+// Time and packet delivery are supplied by the caller, so tests need no sockets or sleeps.
+type Protocol struct {
+	node       *Node
+	config     Config
+	addresses  map[string]net.Addr
+	send       func(Message, net.Addr) error
+	logf       func(string, ...any)
+	random     *rand.Rand
+	seq        uint64
+	pending    *pendingProbe
+	relays     map[uint64]relayProbe
+	suspicions map[string]time.Time
+	nextProbe  time.Time
+}
+
+func NewProtocol(node *Node, config Config, send func(Message, net.Addr) error, logf func(string, ...any)) (*Protocol, error) {
+	if node == nil || node.Info.ID == "" || send == nil {
+		return nil, fmt.Errorf("node ID and send function are required")
+	}
+	if config.ProbeInterval <= 0 || config.DirectTimeout <= 0 || config.IndirectTimeout <= 0 || config.SuspectTimeout <= 0 || config.Helpers < 0 {
+		return nil, fmt.Errorf("timeouts and interval must be positive, helpers must be nonnegative")
+	}
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	p := &Protocol{
+		node: node, config: config, send: send, logf: logf,
+		addresses:  make(map[string]net.Addr),
+		relays:     make(map[uint64]relayProbe),
+		suspicions: make(map[string]time.Time),
+		random:     rand.New(rand.NewSource(time.Now().UnixNano())),
+	}
+	for id, member := range node.Members {
+		if id == "" || id != member.ID {
+			return nil, fmt.Errorf("invalid membership ID %q", id)
+		}
+		addr, err := net.ResolveUDPAddr("udp4", member.Addr)
+		if err != nil || addr.Port == 0 || addr.IP == nil || addr.IP.IsUnspecified() {
+			return nil, fmt.Errorf("invalid member address for %s: %q", id, member.Addr)
+		}
+		p.addresses[id] = addr
+	}
+	return p, nil
+}
+
+func (p *Protocol) emit(kind, target string, seq uint64, destination string) {
+	msg := Message{Type: kind, From: p.node.Info.ID, Seq: seq, Target: target}
+	if err := p.send(msg, p.addresses[destination]); err != nil {
+		p.logf("send %s to %s failed: %v", kind, destination, err)
+	}
+}
+
+// Tick advances deadlines even when no network packets arrive.
+func (p *Protocol) Tick(now time.Time) {
+	p.expire(now)
+	if p.nextProbe.IsZero() {
+		p.nextProbe = now.Add(p.config.ProbeInterval)
+	}
+	if now.Before(p.nextProbe) {
+		return
+	}
+	p.nextProbe = now.Add(p.config.ProbeInterval)
+	if p.pending != nil {
+		return
+	}
+	peers := p.candidates("", false)
+	if len(peers) > 0 {
+		p.startProbe(peers[0], now)
+	}
+}
+
+func (p *Protocol) startProbe(target string, now time.Time) {
+	p.seq++
+	p.pending = &pendingProbe{seq: p.seq, target: target, deadline: now.Add(p.config.DirectTimeout)}
+	p.logf("ping %s seq=%d", target, p.seq)
+	p.emit("ping", "", p.seq, target)
+}
+
+// A helper uses its own sequence number for the forwarded ping, then translates
+// the acknowledgement back to the requester's original sequence number.
+func (p *Protocol) Handle(received ReceivedMessage, now time.Time) {
+	p.expire(now)
+	msg := received.Message
+	expected, known := p.addresses[msg.From]
+	if !known || received.Sender == nil || expected.String() != received.Sender.String() || msg.Seq == 0 || msg.From == p.node.Info.ID {
+		return
+	}
+	switch msg.Type {
+	case "ping":
+		p.emit("ack", "", msg.Seq, msg.From)
+	case "ack":
+		if relay, ok := p.relays[msg.Seq]; ok && relay.target == msg.From {
+			delete(p.relays, msg.Seq)
+			p.emit("indirect-ack", relay.target, relay.requestSeq, relay.requester)
+			return
+		}
+		if p.pending != nil && p.pending.seq == msg.Seq && p.pending.target == msg.From {
+			p.succeeded("direct")
+		}
+	case "ping-req":
+		member, ok := p.node.Members[msg.Target]
+		if !ok || member.Status == Dead || msg.Target == p.node.Info.ID || msg.Target == msg.From {
+			return
+		}
+		// Duplicate requests must not allocate another relay or extend its deadline.
+		for _, relay := range p.relays {
+			if relay.requester == msg.From && relay.requestSeq == msg.Seq {
+				return
+			}
+		}
+		p.seq++
+		p.relays[p.seq] = relayProbe{requester: msg.From, requestSeq: msg.Seq, target: msg.Target, deadline: now.Add(p.config.IndirectTimeout)}
+		p.logf("helping %s probe %s seq=%d relay=%d", msg.From, msg.Target, msg.Seq, p.seq)
+		p.emit("ping", "", p.seq, msg.Target)
+	case "indirect-ack":
+		probe := p.pending
+		if probe != nil && probe.indirect && probe.seq == msg.Seq && probe.target == msg.Target && probe.helpers[msg.From] {
+			p.succeeded("indirect")
+		}
+	}
+}
+
+func (p *Protocol) succeeded(path string) {
+	probe := p.pending
+	p.logf("probe succeeded target=%s seq=%d via=%s", probe.target, probe.seq, path)
+	// Local recovery only. Versioned suspicion refutation and gossip are milestone 4.
+	if p.node.Members[probe.target].Status == Suspect {
+		p.setStatus(probe.target, Alive)
+		delete(p.suspicions, probe.target)
+	}
+	p.pending = nil
+}
+
+func (p *Protocol) expire(now time.Time) {
+	for seq, relay := range p.relays {
+		if !now.Before(relay.deadline) {
+			delete(p.relays, seq)
+		}
+	}
+	probe := p.pending
+	if probe != nil && !now.Before(probe.deadline) {
+		if !probe.indirect {
+			probe.indirect = true
+			// Preserve the original absolute deadline even if the event loop was delayed.
+			probe.deadline = probe.deadline.Add(p.config.IndirectTimeout)
+			probe.helpers = make(map[string]bool)
+			helpers := p.candidates(probe.target, true)
+			if len(helpers) > p.config.Helpers {
+				helpers = helpers[:p.config.Helpers]
+			}
+			for _, id := range helpers {
+				probe.helpers[id] = true
+			}
+			if len(helpers) == 0 {
+				probe.deadline = probe.deadline.Add(-p.config.IndirectTimeout)
+			} else if now.Before(probe.deadline) {
+				p.logf("direct timeout target=%s seq=%d helpers=%v", probe.target, probe.seq, helpers)
+				for _, id := range helpers {
+					p.emit("ping-req", probe.target, probe.seq, id)
+				}
+			}
+		}
+		if !now.Before(probe.deadline) {
+			if p.node.Members[probe.target].Status == Alive {
+				p.setStatus(probe.target, Suspect)
+				p.suspicions[probe.target] = probe.deadline.Add(p.config.SuspectTimeout)
+			}
+			p.logf("probe failed target=%s seq=%d", probe.target, probe.seq)
+			p.pending = nil
+		}
+	}
+	for id, deadline := range p.suspicions {
+		if !now.Before(deadline) {
+			p.setStatus(id, Dead)
+			delete(p.suspicions, id)
+			if p.pending != nil && p.pending.target == id {
+				p.pending = nil
+			}
+		}
+	}
+}
+
+func (p *Protocol) setStatus(id, status string) {
+	member := p.node.Members[id]
+	p.logf("member %s: %s -> %s", id, member.Status, status)
+	member.Status = status
+	p.node.Members[id] = member
+}
+
+func (p *Protocol) candidates(exclude string, helpersOnly bool) []string {
+	var ids []string
+	for id, member := range p.node.Members {
+		if id == p.node.Info.ID || id == exclude || member.Status == Dead || (helpersOnly && member.Status != Alive) {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	// Sorting first makes seeded test runs repeatable despite map iteration order.
+	sort.Strings(ids)
+	p.random.Shuffle(len(ids), func(i, j int) { ids[i], ids[j] = ids[j], ids[i] })
+	return ids
+}
