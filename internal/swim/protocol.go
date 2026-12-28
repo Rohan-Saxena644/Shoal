@@ -27,11 +27,12 @@ func DefaultConfig() Config {
 }
 
 type pendingProbe struct {
-	seq      uint64
-	target   string
-	deadline time.Time
-	indirect bool
-	helpers  map[string]bool
+	seq         uint64
+	incarnation uint64
+	target      string
+	deadline    time.Time
+	indirect    bool
+	helpers     map[string]bool
 }
 
 type relayProbe struct {
@@ -55,6 +56,7 @@ type Protocol struct {
 	relays     map[uint64]relayProbe
 	suspicions map[string]time.Time
 	nextProbe  time.Time
+	gossip     map[string]gossipUpdate
 }
 
 func NewProtocol(node *Node, config Config, send func(Message, net.Addr) error, logf func(string, ...any)) (*Protocol, error) {
@@ -72,10 +74,11 @@ func NewProtocol(node *Node, config Config, send func(Message, net.Addr) error, 
 		addresses:  make(map[string]net.Addr),
 		relays:     make(map[uint64]relayProbe),
 		suspicions: make(map[string]time.Time),
+		gossip:     make(map[string]gossipUpdate),
 		random:     rand.New(rand.NewSource(time.Now().UnixNano())),
 	}
 	for id, member := range node.Members {
-		if id == "" || id != member.ID {
+		if id == "" || len(id) > 128 || id != member.ID || statusRank(member.Status) == 0 {
 			return nil, fmt.Errorf("invalid membership ID %q", id)
 		}
 		addr, err := net.ResolveUDPAddr("udp4", member.Addr)
@@ -84,14 +87,21 @@ func NewProtocol(node *Node, config Config, send func(Message, net.Addr) error, 
 		}
 		p.addresses[id] = addr
 	}
+	if self, ok := node.Members[node.Info.ID]; !ok || self != node.Info || self.Status != Alive {
+		return nil, fmt.Errorf("local member must match node identity and be alive")
+	}
+	p.queueUpdate(node.Info)
 	return p, nil
 }
 
 func (p *Protocol) emit(kind, target string, seq uint64, destination string) {
 	msg := Message{Type: kind, From: p.node.Info.ID, Seq: seq, Target: target}
+	msg.Updates = p.piggyback(msg, destination)
 	if err := p.send(msg, p.addresses[destination]); err != nil {
 		p.logf("send %s to %s failed: %v", kind, destination, err)
+		return
 	}
+	p.sentUpdates(msg.Updates)
 }
 
 // Tick advances deadlines even when no network packets arrive.
@@ -115,19 +125,26 @@ func (p *Protocol) Tick(now time.Time) {
 
 func (p *Protocol) startProbe(target string, now time.Time) {
 	p.seq++
-	p.pending = &pendingProbe{seq: p.seq, target: target, deadline: now.Add(p.config.DirectTimeout)}
+	p.pending = &pendingProbe{seq: p.seq, incarnation: p.node.Members[target].Incarnation, target: target, deadline: now.Add(p.config.DirectTimeout)}
 	p.logf("ping %s seq=%d", target, p.seq)
 	p.emit("ping", "", p.seq, target)
 }
 
-// A helper uses its own sequence number for the forwarded ping, then translates
-// the acknowledgement back to the requester's original sequence number.
 func (p *Protocol) Handle(received ReceivedMessage, now time.Time) {
 	p.expire(now)
 	msg := received.Message
 	expected, known := p.addresses[msg.From]
 	if !known || received.Sender == nil || expected.String() != received.Sender.String() || msg.Seq == 0 || msg.From == p.node.Info.ID {
 		return
+	}
+	if msg.Type != "ping" && msg.Type != "ack" && msg.Type != "ping-req" && msg.Type != "indirect-ack" {
+		return
+	}
+	if len(msg.Updates) > maxPiggybackUpdates {
+		return
+	}
+	for _, update := range msg.Updates {
+		p.mergeUpdate(update, now)
 	}
 	switch msg.Type {
 	case "ping":
@@ -167,11 +184,7 @@ func (p *Protocol) Handle(received ReceivedMessage, now time.Time) {
 func (p *Protocol) succeeded(path string) {
 	probe := p.pending
 	p.logf("probe succeeded target=%s seq=%d via=%s", probe.target, probe.seq, path)
-	// Local recovery only. Versioned suspicion refutation and gossip are milestone 4.
-	if p.node.Members[probe.target].Status == Suspect {
-		p.setStatus(probe.target, Alive)
-		delete(p.suspicions, probe.target)
-	}
+	// Only a newer alive update can refute suspicion; an ack has no version.
 	p.pending = nil
 }
 
@@ -205,7 +218,8 @@ func (p *Protocol) expire(now time.Time) {
 			}
 		}
 		if !now.Before(probe.deadline) {
-			if p.node.Members[probe.target].Status == Alive {
+			member := p.node.Members[probe.target]
+			if member.Status == Alive && member.Incarnation == probe.incarnation {
 				p.setStatus(probe.target, Suspect)
 				p.suspicions[probe.target] = probe.deadline.Add(p.config.SuspectTimeout)
 			}
@@ -229,6 +243,7 @@ func (p *Protocol) setStatus(id, status string) {
 	p.logf("member %s: %s -> %s", id, member.Status, status)
 	member.Status = status
 	p.node.Members[id] = member
+	p.queueUpdate(member)
 }
 
 func (p *Protocol) candidates(exclude string, helpersOnly bool) []string {

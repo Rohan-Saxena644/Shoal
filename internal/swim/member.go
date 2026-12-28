@@ -7,7 +7,8 @@ const (
 )
 
 type Member struct {
-	ID     string
-	Addr   string
-	Status string
+	ID          string
+	Addr        string
+	Status      string
+	Incarnation uint64
 }

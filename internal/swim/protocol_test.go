@@ -182,7 +182,7 @@ func TestFailedProbeSuspectThenDeadWithoutDeadlineExtension(t *testing.T) {
 	}
 }
 
-func TestFreshProbeClearsLocalSuspicion(t *testing.T) {
+func TestAckAloneCannotClearSuspicion(t *testing.T) {
 	c := newTestCluster(t, "a", "b")
 	a := c.protocols["a"]
 	a.startProbe("b", c.now)
@@ -192,9 +192,8 @@ func TestFreshProbeClearsLocalSuspicion(t *testing.T) {
 	}
 	a.startProbe("b", c.now.Add(200*time.Millisecond))
 	c.incoming("a", "b", Message{Type: "ack", From: "b", Seq: 2}, c.now.Add(210*time.Millisecond))
-	a.Tick(c.now.Add(1200 * time.Millisecond))
-	if c.nodes["a"].Members["b"].Status != Alive || len(a.suspicions) != 0 {
-		t.Fatal("successful reprobe failed to cancel suspicion")
+	if a.pending != nil || c.nodes["a"].Members["b"].Status != Suspect || len(a.suspicions) != 1 {
+		t.Fatal("ack without a newer alive update erased suspicion")
 	}
 }
 
@@ -242,6 +241,9 @@ func TestPeriodicProbesAndHelperSelection(t *testing.T) {
 	a.Tick(c.now.Add(4 * time.Second))
 	if a.pending == nil || a.pending.seq <= seq {
 		t.Fatal("periodic probes did not continue")
+	}
+	if a.pending.indirect {
+		t.Fatal("new probe inherited the previous probe's indirect phase")
 	}
 }
 

@@ -1,9 +1,10 @@
 # SWIM learning project
 
 Go implementation of a membership failure detector, being built toward SWIM
-with gossip and a consistent-hash ring. Milestones 1–3 are implemented: UDP,
-periodic direct probes, indirect probes, and local alive/suspect/dead transitions.
-Gossip, incarnation numbers, joining/rejoining, and the hash ring are still pending.
+with gossip and a consistent-hash ring. Milestones 1–4 are implemented: UDP,
+periodic direct/indirect probes, alive/suspect/dead transitions, piggybacked gossip,
+and incarnation-based suspicion refutation. Joining/rejoining and the hash ring
+are still pending.
 
 ## Run three nodes
 
@@ -57,12 +58,46 @@ Once the cluster is healthy, stop B with Ctrl+C. A and C eventually select B,
 fail the direct and indirect checks, and log `alive -> suspect`, then
 `suspect -> dead`. The timing includes random target selection.
 
-Repeated failed probes do not restart the suspicion deadline. A successful fresh
-probe can clear a local suspicion before that deadline. This is a milestone 3
-local recovery policy: gossip and incarnation-based suspicion refutation come in
-milestone 4. Dead members are retained in the map but excluded from probe target
-selection, and are not automatically resurrected by a late acknowledgement or
-process restart. Restart the cluster for another fresh demo.
+Repeated failures and duplicate gossip do not restart a suspicion deadline.
+An acknowledgement alone does not clear suspicion: the target must announce
+`alive` with a higher incarnation. Dead members are retained in the map but
+excluded from target selection. A higher-incarnation alive update can supersede
+a dead record; a late acknowledgement cannot. Incarnations are in memory, so
+automatic process rejoining is not supported. Restart the cluster for a fresh demo.
+
+## Gossip and incarnation numbers
+
+Every ping, ack, ping-req, and indirect-ack carries membership updates. Each
+member has an incarnation (initially zero). Merge the larger incarnation first;
+at the same incarnation the order is `dead > suspect > alive`. Only a node
+raises its own incarnation to refute an accusation. Example:
+
+1. A suspects B at incarnation 0 and piggybacks that update.
+2. B receives the accusation and announces itself alive at incarnation 1.
+3. A and other peers accept alive/1 and cancel their old suspicion deadlines.
+4. A delayed suspect/0 or dead/0 cannot overwrite alive/1.
+
+Updates about configured peers are accepted only with their configured address.
+Unknown senders, unknown members, and address changes are ignored. This is a
+trusted local-cluster protocol, not authenticated membership.
+
+The queue retains only the latest accepted update per member. Outgoing packets
+carry at most eight updates, with a 1200-byte JSON budget for adding queued
+updates. The sender's own alive record is always included; accusations about
+the destination are prioritized, then updates with fewer sends. Each queued
+update gets `3 * ceil(log2(N+1))` successful local send attempts; successful UDP
+sending does not guarantee delivery. Failed local sends do not consume attempts.
+Finite retransmission makes dissemination best-effort: permanent loss or a long
+partition can prevent convergence. Anti-entropy and automatic partition healing
+are not implemented yet.
+
+To see refutation, start a fresh two-node cluster with `-helpers 0`,
+`-probe-interval 2s`, and `-suspect-timeout 10s`. Add
+`-drop-ping-from node-a` to B only. A's direct probes fail, but B's own probes
+still reach A. A's acknowledgements carry the suspicion back to B; B logs
+`refuting suspicion: alive incarnation=...`, and its next packet carries the
+new version. This deliberately broken path can cause repeated suspicion and
+refutation; it is a demonstration, not a stable healthy network.
 
 Useful flags (defaults):
 
@@ -82,6 +117,7 @@ Useful flags (defaults):
 - `internal/swim/message.go`: wire messages; `Target` identifies an indirect target.
 - `internal/swim/transport.go`: open UDP sockets and carry decoded packets.
 - `internal/swim/protocol.go`: probe/relay bookkeeping and membership transitions.
+- `internal/swim/gossip.go`: version ordering, self-refutation, and bounded gossip.
 - `internal/swim/protocol_test.go`: deterministic packet delivery and virtual time.
 
 `Protocol.Tick(now)` advances deadlines and schedules probes. The executable
@@ -101,16 +137,20 @@ Tests cover direct and indirect success, wrong/stale acknowledgement rejection,
 source checks, independent helper/local probes, duplicate relay requests, helper
 expiry, suspicion recovery and expiry, non-extension of suspicion, a delayed event
 loop, peer parsing, receiver shutdown, and ten simulated nodes detecting a crashed
-member without declaring healthy peers dead. Protocol tests use virtual time and
+member without declaring healthy peers dead. Gossip tests cover version ordering,
+self-refutation through a third node, duplicate suspicion deadlines, packet
+budgets, retransmission/replacement, source validation, and dissemination with
+packet loss. Protocol tests use virtual time and
 no operating-system sockets or sleeps. Receiver tests use an in-memory packet
 connection. They supplement the separate-process UDP demo above.
 
 ## Remaining milestones
 
-4. Piggybacked gossip, incarnation numbers, and membership convergence.
 5. Consistent hashing with virtual nodes and measured key movement.
 6. Broader fault injection, partitions, recovery, and automated integration tests.
 7. Benchmarks, pprof, optimization, terminal view, and write-up.
+8. Small AI-infrastructure demo: simulated prompt-prefix caches, round-robin
+   versus consistent-hash routing, and worker failure/recovery measurements.
 
 First performance questions to investigate later: allocations in JSON encoding,
 rebuilding/shuffling peer lists, and the cost of scanning deadlines on each tick.
