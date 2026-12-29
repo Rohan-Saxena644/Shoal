@@ -9,7 +9,6 @@ import (
 	"time"
 )
 
-// A packet connection without OS sockets, for testing receiver ownership/shutdown.
 type testConn struct {
 	packets chan []byte
 	closed  chan struct{}

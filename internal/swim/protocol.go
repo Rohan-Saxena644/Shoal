@@ -43,20 +43,20 @@ type relayProbe struct {
 }
 
 // Protocol is owned by the main event loop. Its methods must not run concurrently.
-// Time and packet delivery are supplied by the caller, so tests need no sockets or sleeps.
 type Protocol struct {
-	node       *Node
-	config     Config
-	addresses  map[string]net.Addr
-	send       func(Message, net.Addr) error
-	logf       func(string, ...any)
-	random     *rand.Rand
-	seq        uint64
-	pending    *pendingProbe
-	relays     map[uint64]relayProbe
-	suspicions map[string]time.Time
-	nextProbe  time.Time
-	gossip     map[string]gossipUpdate
+	OnStatusChange func(Member)
+	node           *Node
+	config         Config
+	addresses      map[string]net.Addr
+	send           func(Message, net.Addr) error
+	logf           func(string, ...any)
+	random         *rand.Rand
+	seq            uint64
+	pending        *pendingProbe
+	relays         map[uint64]relayProbe
+	suspicions     map[string]time.Time
+	nextProbe      time.Time
+	gossip         map[string]gossipUpdate
 }
 
 func NewProtocol(node *Node, config Config, send func(Message, net.Addr) error, logf func(string, ...any)) (*Protocol, error) {
@@ -104,7 +104,6 @@ func (p *Protocol) emit(kind, target string, seq uint64, destination string) {
 	p.sentUpdates(msg.Updates)
 }
 
-// Tick advances deadlines even when no network packets arrive.
 func (p *Protocol) Tick(now time.Time) {
 	p.expire(now)
 	if p.nextProbe.IsZero() {
@@ -163,7 +162,6 @@ func (p *Protocol) Handle(received ReceivedMessage, now time.Time) {
 		if !ok || member.Status == Dead || msg.Target == p.node.Info.ID || msg.Target == msg.From {
 			return
 		}
-		// Duplicate requests must not allocate another relay or extend its deadline.
 		for _, relay := range p.relays {
 			if relay.requester == msg.From && relay.requestSeq == msg.Seq {
 				return
@@ -242,8 +240,16 @@ func (p *Protocol) setStatus(id, status string) {
 	member := p.node.Members[id]
 	p.logf("member %s: %s -> %s", id, member.Status, status)
 	member.Status = status
-	p.node.Members[id] = member
+	p.recordMember(member)
+}
+
+func (p *Protocol) recordMember(member Member) {
+	old := p.node.Members[member.ID]
+	p.node.Members[member.ID] = member
 	p.queueUpdate(member)
+	if p.OnStatusChange != nil && old.Status != member.Status {
+		p.OnStatusChange(member)
+	}
 }
 
 func (p *Protocol) candidates(exclude string, helpersOnly bool) []string {
@@ -254,7 +260,6 @@ func (p *Protocol) candidates(exclude string, helpersOnly bool) []string {
 		}
 		ids = append(ids, id)
 	}
-	// Sorting first makes seeded test runs repeatable despite map iteration order.
 	sort.Strings(ids)
 	p.random.Shuffle(len(ids), func(i, j int) { ids[i], ids[j] = ids[j], ids[i] })
 	return ids

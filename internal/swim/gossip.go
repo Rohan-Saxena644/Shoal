@@ -30,8 +30,6 @@ func (p *Protocol) queueUpdate(member Member) {
 	p.gossip[member.ID] = gossipUpdate{member: member}
 }
 
-// Merge only configured identities/addresses. Joining and address changes need
-// a separate bootstrap policy; gossip here does not authorize new senders.
 func (p *Protocol) mergeUpdate(update Member, now time.Time) {
 	current, known := p.node.Members[update.ID]
 	if !known || update.Addr != current.Addr || statusRank(update.Status) == 0 {
@@ -41,7 +39,6 @@ func (p *Protocol) mergeUpdate(update Member, now time.Time) {
 		if update.Incarnation < current.Incarnation || (update.Status == Alive && update.Incarnation == current.Incarnation) {
 			return
 		}
-		// A live process refutes accusations about itself, never about another node.
 		if update.Incarnation == ^uint64(0) {
 			p.logf("cannot refute exhausted incarnation for %s", update.ID)
 			return
@@ -58,8 +55,7 @@ func (p *Protocol) mergeUpdate(update Member, now time.Time) {
 		(update.Incarnation == current.Incarnation && statusRank(update.Status) <= statusRank(current.Status)) {
 		return
 	}
-	p.node.Members[update.ID] = update
-	p.queueUpdate(update)
+	p.recordMember(update)
 	delete(p.suspicions, update.ID)
 	if update.Status == Suspect {
 		p.suspicions[update.ID] = now.Add(p.config.SuspectTimeout)
@@ -70,8 +66,6 @@ func (p *Protocol) mergeUpdate(update Member, now time.Time) {
 	p.logf("member %s: %s/%d -> %s/%d", update.ID, current.Status, current.Incarnation, update.Status, update.Incarnation)
 }
 
-// Always include self so a refutation reaches a peer even after its queued
-// retransmissions run out. Prioritize accusations about the destination next.
 func (p *Protocol) piggyback(msg Message, destination string) []Member {
 	msg.Updates = []Member{p.node.Info}
 	var ids []string

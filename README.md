@@ -1,10 +1,10 @@
 # SWIM learning project
 
-Go implementation of a membership failure detector, being built toward SWIM
-with gossip and a consistent-hash ring. Milestones 1–4 are implemented: UDP,
+Go implementation of SWIM membership and consistent hashing.
+Milestones 1–5 cover UDP,
 periodic direct/indirect probes, alive/suspect/dead transitions, piggybacked gossip,
-and incarnation-based suspicion refutation. Joining/rejoining and the hash ring
-are still pending.
+incarnation-based suspicion refutation, and a virtual-node ring.
+Peer discovery and automatic rejoining are still pending.
 
 ## Run three nodes
 
@@ -65,6 +65,22 @@ excluded from target selection. A higher-incarnation alive update can supersede
 a dead record; a late acknowledgement cannot. Incarnations are in memory, so
 automatic process rejoining is not supported. Restart the cluster for a fresh demo.
 
+## Consistent hashing
+
+Each process builds a ring from its local membership view. Use the same
+`-vnodes` value on every node (default 128). Each virtual node hashes a
+member ID and replica index to a point. A key belongs to the first point at
+or after its hash, wrapping to the first point when necessary.
+
+Suspected nodes keep their keys. A local or gossiped death removes the
+member's points. A newer alive record restores them. During the crash demo,
+each survivor logs how many of 1,000 sample keys changed owners. This measures
+routing changes only. The program does not store or transfer user data.
+
+Run `go test -v ./internal/ring -run TestKeyMovement` for the distribution
+of 100,000 keys across five nodes and the effect of joining and removing
+the fifth member with 1, 32, 128 and 512 virtual nodes per member.
+
 ## Gossip and incarnation numbers
 
 Every ping, ack, ping-req, and indirect-ack carries membership updates. Each
@@ -113,6 +129,8 @@ Useful flags (defaults):
 - `cmd/swim/main.go`: flags, UDP JSON encoding, receiver goroutine, main event loop,
   and signal-driven shutdown. Main is the only owner of protocol state.
 - `cmd/swim/config.go`: parse and validate multiple peer IDs and UDP addresses.
+- `cmd/swim/routing.go`: apply status changes and report sample key movement.
+- `internal/ring/ring.go`: virtual node placement, membership edits and lookup.
 - `internal/swim/node.go`, `member.go`: local node and its membership view.
 - `internal/swim/message.go`: wire messages; `Target` identifies an indirect target.
 - `internal/swim/transport.go`: open UDP sockets and carry decoded packets.
@@ -146,7 +164,6 @@ connection. They supplement the separate-process UDP demo above.
 
 ## Remaining milestones
 
-5. Consistent hashing with virtual nodes and measured key movement.
 6. Broader fault injection, partitions, recovery, and automated integration tests.
 7. Benchmarks, pprof, optimization, terminal view, and write-up.
 8. Small AI-infrastructure demo: simulated prompt-prefix caches, round-robin

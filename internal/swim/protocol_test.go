@@ -90,7 +90,6 @@ func TestDirectProbeAndAckValidation(t *testing.T) {
 			t.Fatalf("accepted invalid acknowledgement %+v", msg)
 		}
 	}
-	// Correct identity with the wrong source address is also rejected.
 	c.incoming("a", "c", Message{Type: "ack", From: "b", Seq: 1}, c.now)
 	if p.pending == nil {
 		t.Fatal("accepted wrong source")
@@ -99,7 +98,6 @@ func TestDirectProbeAndAckValidation(t *testing.T) {
 	if p.pending != nil || c.nodes["a"].Members["b"].Status != Alive {
 		t.Fatal("matching direct acknowledgement failed")
 	}
-	// A duplicate must not complete the next probe.
 	p.startProbe("b", c.now)
 	c.incoming("a", "b", Message{Type: "ack", From: "b", Seq: 1}, c.now)
 	if p.pending == nil || p.pending.seq != 2 {
@@ -117,7 +115,6 @@ func TestIndirectProbeRescuesLostDirectPath(t *testing.T) {
 	if a.pending == nil || !a.pending.indirect || !a.pending.helpers["c"] {
 		t.Fatal("direct timeout did not ask c to help")
 	}
-	// A result from the target pretending to be a helper must not count.
 	c.incoming("a", "b", Message{Type: "indirect-ack", From: "b", Target: "b", Seq: 1}, c.now)
 	if a.pending == nil {
 		t.Fatal("accepted an unselected helper")
@@ -137,7 +134,7 @@ func TestHelperKeepsOwnProbeSeparate(t *testing.T) {
 	helper.startProbe("b", c.now)
 	request := Message{Type: "ping-req", From: "a", Target: "b", Seq: 1}
 	c.incoming("c", "a", request, c.now)
-	c.incoming("c", "a", request, c.now) // Duplicate request.
+	c.incoming("c", "a", request, c.now)
 	if len(helper.relays) != 1 || helper.pending.seq != 1 || helper.seq != 2 {
 		t.Fatal("relay collided with own probe or duplicate allocated another relay")
 	}
@@ -186,7 +183,7 @@ func TestAckAloneCannotClearSuspicion(t *testing.T) {
 	c := newTestCluster(t, "a", "b")
 	a := c.protocols["a"]
 	a.startProbe("b", c.now)
-	a.Tick(c.now.Add(100 * time.Millisecond)) // No helper available.
+	a.Tick(c.now.Add(100 * time.Millisecond))
 	if c.nodes["a"].Members["b"].Status != Suspect {
 		t.Fatal("expected suspicion without helpers")
 	}
@@ -201,7 +198,6 @@ func TestLateAckCannotBeatUnprocessedTimeout(t *testing.T) {
 	c := newTestCluster(t, "a", "b", "c")
 	a := c.protocols["a"]
 	a.startProbe("b", c.now)
-	// No Tick runs before this delayed acknowledgement. Handle must still expire it.
 	c.incoming("a", "b", Message{Type: "ack", From: "b", Seq: 1}, c.now.Add(301*time.Millisecond))
 	if a.pending != nil || c.nodes["a"].Members["b"].Status != Suspect {
 		t.Fatal("late acknowledgement won against an unprocessed deadline")
@@ -272,7 +268,6 @@ func TestTenNodesDetectCrashWithoutFalseDeaths(t *testing.T) {
 		for _, id := range []string{"a", "b", "c", "d", "e", "f", "g", "h", "i"} {
 			c.protocols[id].Tick(c.now)
 		}
-		// Node j has crashed: it neither advances its clock nor receives packets.
 		c.deliver(t, func(packet testPacket) bool { return packet.from == "j" || packet.to == "j" })
 	}
 	for id, node := range c.nodes {

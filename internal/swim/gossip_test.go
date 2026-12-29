@@ -68,7 +68,6 @@ func TestPiggybackRefutationRoundTrip(t *testing.T) {
 	accusation := c.nodes["a"].Members["b"]
 	accusation.Status = Suspect
 	a.mergeUpdate(accusation, c.now)
-	// Only a initially suspects b. The ping tells b; its ack carries alive/1.
 	a.startProbe("b", c.now)
 	c.deliver(t, nil)
 	if a.pending != nil || len(a.suspicions) != 0 {
@@ -115,7 +114,7 @@ func TestGossipCannotBypassSourceOrMembershipValidation(t *testing.T) {
 	dead := old
 	dead.Status = Dead
 	msg := Message{Type: "ping", From: "b", Seq: 1, Updates: []Member{dead}}
-	c.incoming("a", "c", msg, c.now) // Claimed b, actual c.
+	c.incoming("a", "c", msg, c.now)
 	if p.node.Members["c"] != old {
 		t.Fatal("wrong source injected gossip")
 	}
@@ -185,7 +184,6 @@ func TestPiggybackBudgetRetransmissionAndReplacement(t *testing.T) {
 	if p.gossip[names[1]].sent != 0 || p.gossip[names[1]].member != newer {
 		t.Fatal("replacement retained old version/budget")
 	}
-	// A failed send must not consume the retransmission budget.
 	send := p.send
 	p.send = func(Message, net.Addr) error { return fmt.Errorf("injected send failure") }
 	p.emit("ping", "", 2, names[1])

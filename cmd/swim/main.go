@@ -28,6 +28,7 @@ func run() error {
 	peer := flag.String("peer", "", "Single peer address (legacy flag)")
 	peerID := flag.String("peer-id", "", "Single peer ID (legacy flag)")
 	config := swim.DefaultConfig()
+	vnodes := flag.Int("vnodes", 128, "Virtual nodes per ring member")
 	flag.DurationVar(&config.ProbeInterval, "probe-interval", config.ProbeInterval, "Time between probes")
 	flag.DurationVar(&config.DirectTimeout, "probe-timeout", config.DirectTimeout, "Direct acknowledgement timeout")
 	flag.DurationVar(&config.IndirectTimeout, "indirect-timeout", config.IndirectTimeout, "Indirect acknowledgement timeout")
@@ -35,6 +36,9 @@ func run() error {
 	flag.IntVar(&config.Helpers, "helpers", config.Helpers, "Maximum indirect probe helpers")
 	dropPingFrom := flag.String("drop-ping-from", "", "Demo: ignore incoming pings from these comma-separated node IDs")
 	flag.Parse()
+	if *vnodes < 1 || *vnodes > 4096 {
+		return fmt.Errorf("vnodes must be between 1 and 4096")
+	}
 
 	if strings.TrimSpace(*id) == "" {
 		return fmt.Errorf("local node ID must not be empty")
@@ -86,6 +90,8 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	routing := newRouting(members, *vnodes, logf)
+	protocol.OnStatusChange = routing.update
 	ignoredPings := make(map[string]bool)
 	for _, name := range strings.Split(*dropPingFrom, ",") {
 		name = strings.TrimSpace(name)
@@ -109,8 +115,6 @@ func run() error {
 		<-done
 	}()
 
-	// Main owns protocol state. Packet handling also checks absolute deadlines,
-	// so a delayed clock event cannot turn a late acknowledgement into success.
 	clock := time.NewTicker(25 * time.Millisecond)
 	defer clock.Stop()
 	protocol.Tick(time.Now())
