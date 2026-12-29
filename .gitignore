@@ -3,3 +3,5 @@
 *.test
 *.prof
 *.pprof
+/LINKEDIN.md
+/.gitignore
