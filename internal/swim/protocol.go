@@ -48,6 +48,7 @@ type Protocol struct {
 	node           *Node
 	config         Config
 	addresses      map[string]net.Addr
+	peerIDs        []string
 	send           func(Message, net.Addr) error
 	logf           func(string, ...any)
 	random         *rand.Rand
@@ -86,7 +87,11 @@ func NewProtocol(node *Node, config Config, send func(Message, net.Addr) error, 
 			return nil, fmt.Errorf("invalid member address for %s: %q", id, member.Addr)
 		}
 		p.addresses[id] = addr
+		if id != node.Info.ID {
+			p.peerIDs = append(p.peerIDs, id)
+		}
 	}
+	sort.Strings(p.peerIDs)
 	if self, ok := node.Members[node.Info.ID]; !ok || self != node.Info || self.Status != Alive {
 		return nil, fmt.Errorf("local member must match node identity and be alive")
 	}
@@ -253,14 +258,14 @@ func (p *Protocol) recordMember(member Member) {
 }
 
 func (p *Protocol) candidates(exclude string, helpersOnly bool) []string {
-	var ids []string
-	for id, member := range p.node.Members {
-		if id == p.node.Info.ID || id == exclude || member.Status == Dead || (helpersOnly && member.Status != Alive) {
+	ids := make([]string, 0, len(p.peerIDs))
+	for _, id := range p.peerIDs {
+		status := p.node.Members[id].Status
+		if id == exclude || status == Dead || (helpersOnly && status != Alive) {
 			continue
 		}
 		ids = append(ids, id)
 	}
-	sort.Strings(ids)
 	p.random.Shuffle(len(ids), func(i, j int) { ids[i], ids[j] = ids[j], ids[i] })
 	return ids
 }

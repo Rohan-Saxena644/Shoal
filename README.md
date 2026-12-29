@@ -1,7 +1,7 @@
 # SWIM learning project
 
 Go implementation of SWIM membership and consistent hashing.
-Milestones 1–5 cover UDP,
+The core features include UDP,
 periodic direct/indirect probes, alive/suspect/dead transitions, piggybacked gossip,
 incarnation-based suspicion refutation, and a virtual-node ring.
 Peer discovery and automatic rejoining are still pending.
@@ -162,13 +162,48 @@ packet loss. Protocol tests use virtual time and
 no operating-system sockets or sleeps. Receiver tests use an in-memory packet
 connection. They supplement the separate-process UDP demo above.
 
-## Remaining milestones
+## Fault tests and performance
 
-6. Broader fault injection, partitions, recovery, and automated integration tests.
-7. Benchmarks, pprof, optimization, terminal view, and write-up.
-8. Small AI-infrastructure demo: simulated prompt-prefix caches, round-robin
-   versus consistent-hash routing, and worker failure/recovery measurements.
+Use `-view` on a node to print its local membership and sample key counts every
+two seconds. Ring changes also print the fraction of sample keys reassigned.
+Fault tests exercise packet loss, reordered ACKs, recovery during suspicion and
+a prolonged split. After a long partition each side can exclude the other,
+so two healthy processes may disagree on key ownership.
 
-First performance questions to investigate later: allocations in JSON encoding,
-rebuilding/shuffling peer lists, and the cost of scanning deadlines on each tick.
-Measure before optimizing these paths.
+Run from the repo root with Go 1.27.4:
+
+```bash
+go test ./internal/swim -run TestCrashTraffic -v
+go test -run '^$' -bench . -benchmem -benchtime=400ms -count=3 -p 1 ./internal/ring ./internal/swim
+go test ./internal/swim -run '^$' -bench HealthyRound/100 -cpuprofile /tmp/shoal.cpu -o /tmp/shoal.test
+go tool pprof -top -cum /tmp/shoal.test /tmp/shoal.cpu
+```
+
+Median of three runs on Linux amd64, Intel i7-13620H, 128 virtual nodes per
+member. Lookup includes hashing a prebuilt key and binary search, with zero
+heap allocations per lookup. The membership edit measures removing and adding
+one ID back to the ring, excluding data transfer and sample reporting.
+
+| Members | Mean lookup cost | Lookups/s | Remove + re-add | Healthy round |
+| ---: | ---: | ---: | ---: | ---: |
+| 10 | 128.4 ns | 7.79M | 0.190 ms | 0.024 ms |
+| 100 | 154.0 ns | 6.49M | 2.988 ms | 0.638 ms |
+| 200 | 162.8 ns | 6.14M | 6.770 ms | 1.282 ms |
+
+A healthy round advances virtual time one probe interval and processes one
+ping/ack exchange per node through an in-memory queue. No UDP, network delay,
+or transport encoding is included. The first 100-node CPU profile attributed
+about 51% of samples to sorting peer IDs. Sorting the fixed ID list once at
+startup saved work while keeping status checks and random shuffling per probe.
+A paired profile run went from 1.34 ms to 0.57 ms per round.
+
+In a separate seeded 100-node simulation, one node was offline from startup.
+Using default timeouts, 25 ms ticks and immediate delivery among survivors,
+the first dead record appeared at 9 simulated seconds and all 99 survivors
+agreed by 16 s. The run counted 1,644 attempted sends (1.04 per survivor per
+second), including packets to the failed node, and 272,888 JSON payload bytes
+excluding network headers. Detection time varies with probe choices and loss.
+
+## Next
+
+Compare round-robin and prefix-based routing with simulated inference caches.

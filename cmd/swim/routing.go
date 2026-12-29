@@ -1,10 +1,28 @@
 package main
 
 import (
+	"sort"
 	"strconv"
 	"swim/internal/ring"
 	"swim/internal/swim"
 )
+
+func (r *routingTable) show(members map[string]swim.Member) {
+	counts := make(map[string]int)
+	for _, id := range r.owners {
+		counts[id]++
+	}
+	ids := make([]string, 0, len(members))
+	for id := range members {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	r.logf("%-16s %-8s %12s %12s", "member", "status", "incarnation", "sample keys")
+	for _, id := range ids {
+		m := members[id]
+		r.logf("%-16s %-8s %12d %12d", id, m.Status, m.Incarnation, counts[id])
+	}
+}
 
 type routingTable struct {
 	ring   *ring.Ring

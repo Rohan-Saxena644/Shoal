@@ -29,6 +29,7 @@ func run() error {
 	peerID := flag.String("peer-id", "", "Single peer ID (legacy flag)")
 	config := swim.DefaultConfig()
 	vnodes := flag.Int("vnodes", 128, "Virtual nodes per ring member")
+	view := flag.Bool("view", false, "Print membership and sample key ownership every 2s")
 	flag.DurationVar(&config.ProbeInterval, "probe-interval", config.ProbeInterval, "Time between probes")
 	flag.DurationVar(&config.DirectTimeout, "probe-timeout", config.DirectTimeout, "Direct acknowledgement timeout")
 	flag.DurationVar(&config.IndirectTimeout, "indirect-timeout", config.IndirectTimeout, "Indirect acknowledgement timeout")
@@ -92,6 +93,12 @@ func run() error {
 	}
 	routing := newRouting(members, *vnodes, logf)
 	protocol.OnStatusChange = routing.update
+	var viewC <-chan time.Time
+	if *view {
+		refresh := time.NewTicker(2 * time.Second)
+		defer refresh.Stop()
+		viewC = refresh.C
+	}
 	ignoredPings := make(map[string]bool)
 	for _, name := range strings.Split(*dropPingFrom, ",") {
 		name = strings.TrimSpace(name)
@@ -129,6 +136,8 @@ func run() error {
 			protocol.Handle(incoming, time.Now())
 		case <-clock.C:
 			protocol.Tick(time.Now())
+		case <-viewC:
+			routing.show(members)
 		case err := <-errors:
 			if ctx.Err() != nil {
 				return nil

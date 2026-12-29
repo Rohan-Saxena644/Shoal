@@ -21,12 +21,14 @@ type testCluster struct {
 	packets   []testPacket
 }
 
-func newTestCluster(t *testing.T, names ...string) *testCluster {
+func newTestCluster(t testing.TB, names ...string) *testCluster {
 	t.Helper()
 	c := &testCluster{now: time.Unix(1000, 0), nodes: make(map[string]*Node), protocols: make(map[string]*Protocol)}
+	byAddr := make(map[string]string)
 	addresses := make(map[string]string)
 	for i, name := range names {
 		addresses[name] = fmt.Sprintf("127.0.0.1:%d", 9001+i)
+		byAddr[addresses[name]] = name
 	}
 	for _, name := range names {
 		node := &Node{Members: make(map[string]Member)}
@@ -39,11 +41,9 @@ func newTestCluster(t *testing.T, names ...string) *testCluster {
 			if addr == nil {
 				t.Fatal("nil destination")
 			}
-			for id, address := range addresses {
-				if addr.String() == address {
-					c.packets = append(c.packets, testPacket{from: name, to: id, message: msg})
-					return nil
-				}
+			if id, ok := byAddr[addr.String()]; ok {
+				c.packets = append(c.packets, testPacket{from: name, to: id, message: msg})
+				return nil
 			}
 			return fmt.Errorf("unknown destination %s", addr)
 		}
@@ -61,7 +61,7 @@ func (c *testCluster) incoming(to, from string, msg Message, now time.Time) {
 	c.protocols[to].Handle(ReceivedMessage{Message: msg, Sender: c.protocols[to].addresses[from]}, now)
 }
 
-func (c *testCluster) deliver(t *testing.T, drop func(testPacket) bool) {
+func (c *testCluster) deliver(t testing.TB, drop func(testPacket) bool) {
 	t.Helper()
 	for steps := 0; len(c.packets) > 0; steps++ {
 		if steps > 1000 {
